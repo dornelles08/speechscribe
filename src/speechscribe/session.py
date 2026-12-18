@@ -31,6 +31,7 @@ class Session:
         self.t0 = time.time()
         self.segments = []
         self.words = 0
+        self.failures = 0  # trechos cuja transcricao falhou (audio segue no .wav)
         self.save_txt = save_txt
         self.save_segments = save_segments
         self._txt = None
@@ -61,6 +62,10 @@ class Session:
             self._txt.write(text + "\n")
             self._txt.flush()  # write-through: nada se perde se o app fechar
 
+    def note_failure(self):
+        """Registra um trecho perdido por falha de transcricao (nunca silencioso)."""
+        self.failures += 1
+
     def close(self):
         if self._wav is not None:
             self._wav.close()
@@ -76,6 +81,8 @@ class Session:
         }
         if self.save_segments:
             data["segmentos"] = self.segments
+        if self.failures:
+            data["falhas_transcricao"] = self.failures
         self.json_path.write_text(
             json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
         )
@@ -83,4 +90,5 @@ class Session:
             "txt": str(self.txt_path),
             "wav": str(self.wav_path),
             "json": str(self.json_path),
+            "falhas": self.failures,
         }
