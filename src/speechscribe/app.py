@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QSpinBox,
     QTextEdit,
@@ -40,6 +41,32 @@ from . import __version__
 
 setup_logging()
 logger = logging.getLogger("speechscribe")
+
+
+def apply_overrides(config, device=None, model=None, lang=None, out_dir=None,
+                    whisper_device=None, whisper_compute=None,
+                    whisper_threads=None, whisper_beam=None):
+    """Aplica apenas overrides explicitamente informados (None = nao informado).
+
+    Sentinela None — e nao comparacao com defaults — para que um valor de CLI
+    igual ao default padrao tambem sobrescreva o settings.json.
+    """
+    if device is not None:
+        config.set("device", device)
+    if model is not None:
+        config.set("model", model)
+    if lang is not None:
+        config.set("lang", lang)
+    if out_dir is not None:
+        config.set("out_dir", str(out_dir))
+    if whisper_device is not None:
+        config.set("whisper_device", whisper_device)
+    if whisper_compute is not None:
+        config.set("whisper_compute", whisper_compute)
+    if whisper_threads is not None:
+        config.set("whisper_threads", whisper_threads)
+    if whisper_beam is not None:
+        config.set("whisper_beam", whisper_beam)
 
 
 class SettingsDialog(QDialog):
@@ -191,6 +218,12 @@ class SettingsDialog(QDialog):
         self.chk_save_segments.setChecked(bool(self.config.get("save_segments", True)))
 
     def _save(self):
+        if not self.edit_out_dir.text().strip():
+            QMessageBox.warning(
+                self, "Configuracao invalida",
+                "Informe a pasta onde salvar as transcricoes.",
+            )
+            return
         self.config.set("model", self.cmb_model.currentText())
         self.config.set("lang", self.edit_lang.text().strip() or DEFAULT_LANG)
         dev_text = self.edit_device.text().strip()
@@ -215,19 +248,21 @@ class MainWindow(QMainWindow):
     req_stop = Signal()
     req_device = Signal(object)
     req_model = Signal(str)
+    req_stt_reload = Signal(str, str, str, str, object, int)
+    req_worker_cfg = Signal(str, bool, bool, str, str, float, float)
     req_selftest = Signal()
 
     def __init__(
         self,
         device=None,
-        model=DEFAULT_MODEL,
-        lang=DEFAULT_LANG,
+        model=None,
+        lang=None,
         out_dir=None,
         selftest=False,
-        whisper_device="auto",
-        whisper_compute="auto",
+        whisper_device=None,
+        whisper_compute=None,
         whisper_threads=None,
-        whisper_beam=1,
+        whisper_beam=None,
     ):
         super().__init__()
         self.setWindowTitle(f"SpeechScribe v{__version__}")
@@ -275,22 +310,11 @@ class MainWindow(QMainWindow):
                                 whisper_device, whisper_compute,
                                 whisper_threads, whisper_beam):
         """Argumentos de linha de comando sobrescrevem o config."""
-        if device is not None:
-            self.config.set("device", device)
-        if model != DEFAULT_MODEL:
-            self.config.set("model", model)
-        if lang != DEFAULT_LANG:
-            self.config.set("lang", lang)
-        if out_dir is not None:
-            self.config.set("out_dir", out_dir)
-        if whisper_device != "auto":
-            self.config.set("whisper_device", whisper_device)
-        if whisper_compute != "auto":
-            self.config.set("whisper_compute", whisper_compute)
-        if whisper_threads is not None:
-            self.config.set("whisper_threads", whisper_threads)
-        if whisper_beam != 1:
-            self.config.set("whisper_beam", whisper_beam)
+        apply_overrides(
+            self.config, device=device, model=model, lang=lang, out_dir=out_dir,
+            whisper_device=whisper_device, whisper_compute=whisper_compute,
+            whisper_threads=whisper_threads, whisper_beam=whisper_beam,
+        )
 
     # ------------------------------------------------------------ interface
     def _build_ui(self):
@@ -318,7 +342,7 @@ class MainWindow(QMainWindow):
         top.addWidget(QLabel("Modelo"))
         self.cmb_model = QComboBox()
         self.cmb_model.addItems(MODELS)
-        self.cmb_model.setCurrentText(DEFAULT_MODEL)
+        self.cmb_model.setCurrentText(self.config.get("model", DEFAULT_MODEL))
         self.cmb_model.currentTextChanged.connect(self._on_model_change)
         top.addWidget(self.cmb_model)
         self.btn_settings = QPushButton("Configuracoes")
@@ -337,6 +361,12 @@ class MainWindow(QMainWindow):
         self.lbl_update.setAlignment(Qt.AlignCenter)
         self.lbl_update.hide()
         lay.addWidget(self.lbl_update)
+
+        self.lbl_error = QLabel("")
+        self.lbl_error.setObjectName("error")
+        self.lbl_error.setWordWrap(True)
+        self.lbl_error.hide()
+        lay.addWidget(self.lbl_error)
 
         self.scope = Scope()
         lay.addWidget(self.scope)
@@ -376,13 +406,54 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key_Enter), self, activated=self._toggle)
 
     def _open_settings(self):
+        keys = ("model", "lang", "whisper_device", "whisper_compute",
+                "whisper_threads", "whisper_beam", "out_dir", "save_txt",
+                "save_segments", "device", "silence_end", "max_segment_s")
+        before = {k: self.config.get(k) for k in keys}
         dlg = SettingsDialog(self.config, self)
-        if dlg.exec():
-            self.hint.setText(f"salvando em {self.config.get('out_dir')}")
-            # Reconecta worker com novo dispositivo se mudou
-            dev = self.config.get("device")
-            if dev != (self.cmb_device.currentData()):
-                self.req_device.emit(dev)
+        if not dlg.exec():
+            return
+        self.hint.setText(f"salvando em {self.config.get('out_dir')}")
+        changed = {k for k in keys if self.config.get(k) != before[k]}
+        if not changed:
+            return
+        # Saida/sessao/VAD: vale na hora, sem reiniciar.
+        self.req_worker_cfg.emit(
+            str(self.config.get("out_dir")),
+            bool(self.config.get("save_txt", True)),
+            bool(self.config.get("save_segments", True)),
+            self.config.get("lang", DEFAULT_LANG),
+            self.config.get("model", DEFAULT_MODEL),
+            float(self.config.get("silence_end", 0.7)),
+            float(self.config.get("max_segment_s", 15.0)),
+        )
+        # Microfone: reconecta se mudou.
+        if "device" in changed:
+            self.req_device.emit(self.config.get("device"))
+        # Motor Whisper: recarrega na thread do Stt se modelo/idioma/device mudou.
+        if changed & {"model", "lang", "whisper_device", "whisper_compute",
+                      "whisper_threads", "whisper_beam"}:
+            self.cmb_model.blockSignals(True)
+            self.cmb_model.setCurrentText(self.config.get("model", DEFAULT_MODEL))
+            self.cmb_model.blockSignals(False)
+            self._ready_model = False
+            self.btn_rec.setEnabled(False)
+            self.cmb_model.setEnabled(False)
+            self.cmb_device.setEnabled(False)
+            self.btn_settings.setEnabled(False)
+            self.lbl_download.setText("Recarregando modelo Whisper...")
+            self.lbl_download.show()
+            self._on_status(
+                f"Carregando modelo Whisper '{self.config.get('model')}'..."
+            )
+            self.req_stt_reload.emit(
+                self.config.get("model", DEFAULT_MODEL),
+                self.config.get("lang", DEFAULT_LANG),
+                self.config.get("whisper_device", "auto"),
+                self.config.get("whisper_compute", "auto"),
+                self.config.get("whisper_threads"),
+                int(self.config.get("whisper_beam", 1)),
+            )
 
     def _populate_devices(self, device):
         self.cmb_device.addItem("Microfone padrao do sistema", None)
@@ -416,6 +487,8 @@ class MainWindow(QMainWindow):
             device, model, lang, self.out_dir or self.config.get("out_dir"),
             save_txt=self.config.get("save_txt", True),
             save_segments=self.config.get("save_segments", True),
+            silence_end=float(self.config.get("silence_end", 0.7)),
+            max_segment_s=float(self.config.get("max_segment_s", 15.0)),
         )
         self.worker.open_mic = open_mic
         self.worker.stt = self.stt
@@ -427,6 +500,8 @@ class MainWindow(QMainWindow):
         self.req_stop.connect(self.worker.stop_rec)
         self.req_device.connect(self.worker.set_device)
         self.req_model.connect(self.stt.load_model)
+        self.req_stt_reload.connect(self.stt.reload_params)
+        self.req_worker_cfg.connect(self.worker.update_config)
         self.req_selftest.connect(self.stt.transcribe_selftest)
 
         # worker -> interface
@@ -444,9 +519,11 @@ class MainWindow(QMainWindow):
         self.stt.partial_ready.connect(self.worker._on_partial_ready)
         self.stt.segment_ready.connect(self.worker._on_segment_ready)
         self.stt.commit_done.connect(self.worker._on_commit_done)
+        self.stt.segment_error.connect(self.worker._on_segment_error)
 
         # stt -> interface
         self.stt.ready.connect(self._on_model_ready)
+        self.stt.segment_error.connect(self._on_segment_error)
         self.stt.error.connect(self._on_error)
         self.stt.busy.connect(self._on_busy)
         self.stt.selftest_done.connect(self._selftest_done)
@@ -463,6 +540,7 @@ class MainWindow(QMainWindow):
 
     def _start(self):
         self._committed, self._partial = [], ""
+        self.lbl_error.hide()
         self._render()
         self.btn_rec.setChecked(True)
         self.req_start.emit()
@@ -523,6 +601,11 @@ class MainWindow(QMainWindow):
     def _on_model_ready(self, _model=""):
         self._ready_model = True
         self.lbl_download.hide()
+        if _model and _model != self.cmb_model.currentText():
+            # Ressincroniza apos recarga recusada/falha (modelo vigente e o antigo).
+            self.cmb_model.blockSignals(True)
+            self.cmb_model.setCurrentText(_model)
+            self.cmb_model.blockSignals(False)
         self._maybe_ready()
 
     def _maybe_ready(self):
@@ -547,7 +630,25 @@ class MainWindow(QMainWindow):
     def _on_busy(self, busy):
         self.lbl_proc.setVisible(bool(busy))
 
+    def _show_error(self, msg):
+        self.lbl_error.setText(msg.splitlines()[0][:200] if msg else "")
+        self.lbl_error.setVisible(bool(msg))
+
+    def _on_segment_error(self, msg):
+        """Falha de um trecho: visivel e persistente, sem derrubar a gravacao."""
+        self._show_error(msg)
+        logger.error(msg)
+        print(f"[erro] {msg}", file=sys.stderr)
+
     def _on_error(self, msg):
+        logger.error(msg)
+        print(f"[erro] {msg}", file=sys.stderr)
+        if self._recording:
+            # Erro transitorio no meio da gravacao (ex.: parcial): nao troca o
+            # pill de estado nem desabilita o botao; fica no rotulo de erro.
+            self._show_error(msg)
+            return
+        self._show_error(msg)
         low = msg.lower()
         if "microfone" in low or "modelo" in low:
             self.btn_rec.setEnabled(False)
@@ -557,8 +658,6 @@ class MainWindow(QMainWindow):
             "border-radius: 12px; padding: 4px 14px; font-weight: 600;"
         )
         self.lbl_info.setText(msg.splitlines()[0][:120])
-        logger.error(msg)
-        print(f"[erro] {msg}", file=sys.stderr)
 
     @Slot(str)
     def _on_partial(self, text):
@@ -569,12 +668,23 @@ class MainWindow(QMainWindow):
     def _on_segment(self, text):
         self._committed.append(text)
         self._partial = ""
+        self.lbl_error.hide()
         self._render()
 
     @Slot(dict)
     def _on_saved(self, paths):
         self.lbl_info.setText(f"{getattr(self, '_words', 0)} palavras")
-        self.hint.setText(f"ultimo arquivo: {paths['txt']}")
+        txt = paths.get("txt", "")
+        alvo = txt if txt and Path(txt).exists() else paths.get("wav", txt)
+        self.hint.setText(f"ultimo arquivo: {alvo}")
+        falhas = int(paths.get("falhas", 0) or 0)
+        if falhas:
+            self._show_error(
+                f"Transcricao concluida com {falhas} trecho(s) com falha; "
+                "o audio completo esta preservado no .wav."
+            )
+        else:
+            self.lbl_error.hide()
 
     @Slot(dict)
     def _on_stats(self, stats):
@@ -647,6 +757,7 @@ class MainWindow(QMainWindow):
         if not self._closing:
             self._closing = True
             self._ui_timer.stop()
+            QMetaObject.invokeMethod(self.stt, "cancel_pending", Qt.QueuedConnection)
             QMetaObject.invokeMethod(
                 self.worker, "shutdown", Qt.BlockingQueuedConnection
             )
@@ -666,6 +777,7 @@ QLabel#pill { background: #232830; color: #cbd2dc; border: 1px solid #2f3640;
 QLabel#info { color: #8b929c; }
 QLabel#proc { color: #d0a215; font-size: 12px; }
 QLabel#download { color: #d0a215; font-size: 13px; font-weight: 600; }
+QLabel#error { color: #f2555a; font-size: 12px; font-weight: 600; }
 QLabel#hint { color: #5b6472; font-size: 11px; }
 QTextEdit#transcript { background: #1a1d22; border: 1px solid #2a2f37; border-radius: 10px;
                        color: #e8eaed; font-size: 16px; padding: 12px; }
@@ -693,18 +805,19 @@ def main():
     )
     p.add_argument("--device", help="indice ou nome (parcial) do microfone")
     p.add_argument("--list-devices", action="store_true", help="lista os microfones e sai")
+    # Defaults None = "nao informado": settings.json vale; so CLI explicita sobrescreve.
     p.add_argument(
-        "--model", default=DEFAULT_MODEL, choices=MODELS, help="tamanho do Whisper"
+        "--model", default=None, choices=MODELS, help="tamanho do Whisper"
     )
-    p.add_argument("--lang", default=DEFAULT_LANG, help="idioma da fala (ex: pt, en)")
+    p.add_argument("--lang", default=None, help="idioma da fala (ex: pt, en)")
     p.add_argument(
-        "--whisper-device", choices=("auto", "cuda", "cpu"), default="auto",
+        "--whisper-device", choices=("auto", "cuda", "cpu"), default=None,
         help="onde rodar o Whisper (padrao: auto = tenta a GPU)",
     )
     p.add_argument(
         "--whisper-compute",
         choices=("auto", "int8", "int8_float16", "float16", "float32"),
-        default="auto",
+        default=None,
         help="precisao do Whisper (padrao: auto = float16 na GPU, int8 na CPU)",
     )
     p.add_argument(
@@ -712,12 +825,12 @@ def main():
         help="threads de CPU para o Whisper (padrao: automatico)",
     )
     p.add_argument(
-        "--whisper-beam", type=int, default=1,
+        "--whisper-beam", type=int, default=None,
         help="beam size do Whisper (padrao: 1 = mais rapido)",
     )
     p.add_argument(
         "--out",
-        default=str(Path(__file__).resolve().parent.parent.parent / "data" / "transcricoes"),
+        default=None,
         help="pasta onde salvar as gravacoes",
     )
     p.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
