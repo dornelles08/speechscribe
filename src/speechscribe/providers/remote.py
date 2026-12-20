@@ -3,9 +3,9 @@
 Contrato (verificado por spike contra o servidor Vox local):
 - POST {base}/audio/transcriptions multipart (file, model, language,
   response_format=json) -> {"text": ...}; SDK oficial ``openai``.
-- GET /health sem auth (200 ok / 503 model_loading|error) — e so esse
-  endpoint que usamos para readiness/modelo; nao batemos em /v1/models
-  (o /health ja devolve model_loaded e o id do modelo carregado).
+- GET /v1/models com Authorization Bearer (200 ok com lista de modelos)
+  — e so esse endpoint que usamos para readiness/modelo; verificamos se
+  o modelo configurado esta na lista de modelos carregados no servidor.
 - Erros no envelope OpenAI {error:{code,message}}: 401 invalid_api_key,
   404 model_not_found, 400 invalid_audio, 429 quota_exceeded,
   503 model_busy|model_not_ready|gpu_out_of_memory.
@@ -66,8 +66,11 @@ def normalize_base_url(url: str) -> str:
     return f"{parts.scheme}://{hostport}{path}"
 
 
-def _default_health_fetcher(url: str, timeout: float):
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+def _default_health_fetcher(url: str, timeout: float, *, api_key: str | None = None):
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - URL do usuario
             return resp.status, json.loads(resp.read().decode("utf-8", "replace") or "{}")
@@ -181,33 +184,40 @@ class RemoteTranscriptionProvider:
 
     # ------------------------------------------------------------ checks
     def _check_health(self) -> None:
-        url = f"{self._origin}/health"
+        url = f"{self.base_url}/models"
         try:
-            status, body = self._health_fetcher(url, min(HEALTH_TIMEOUT_S, self.timeout))
+            status, body = self._health_fetcher(
+                url, min(HEALTH_TIMEOUT_S, self.timeout), api_key=self._api_key
+            )
         except Exception as e:  # noqa: BLE001 - qualquer falha de rede e indisponibilidade
             raise ProviderUnavailableError(
                 f"Servidor remoto inacessivel em {self._host}: verifique se ele "
                 "esta no ar e alcancavel pela Tailscale/rede."
             ) from e
-        if status == 404:
-            return  # servidor generico sem /health: readiness nao verificavel, segue
-        state = (body or {}).get("status")
-        if status == 200 and state in (None, "ok"):
-            loaded = (body or {}).get("model")
-            if loaded and self.model != loaded and self.model != MODEL_ALIAS:
-                raise ConfigurationError(
-                    f"Modelo '{self.model}' nao esta carregado no servidor "
-                    f"{self.base_url} (carregado: '{loaded}')."
-                )
-            return
-        if state == "model_loading" or not (body or {}).get("model_loaded", True):
-            raise ProviderUnavailableError(
-                "Servidor remoto conectado, mas o modelo ainda esta carregando "
-                f"({self.base_url}). Aguarde e tente de novo."
+        if status in (401, 403):
+            raise ProviderAuthError(
+                f"Falha de autenticacao no servidor remoto (HTTP {status}). "
+                "Verifique a variavel TRANSCRIPTION_API_KEY.",
+                status_code=status,
             )
-        raise ProviderUnavailableError(
-            f"Servidor remoto respondeu HTTP {status} em /health ({self.base_url})."
-        )
+        if status == 404:
+            raise ConfigurationError(
+                f"Endpoint /v1/models nao encontrado em {self.base_url}. "
+                "Confira TRANSCRIPTION_API_URL (deve terminar em /v1).",
+                status_code=status,
+            )
+        if status != 200:
+            raise ProviderUnavailableError(
+                f"Servidor remoto respondeu HTTP {status} em /v1/models "
+                f"({self.base_url})."
+            )
+        data = (body or {}).get("data") or []
+        model_ids = [m.get("id") for m in data if isinstance(m, dict)]
+        if self.model not in model_ids and self.model != MODEL_ALIAS:
+            raise ConfigurationError(
+                f"Modelo '{self.model}' nao esta carregado no servidor "
+                f"{self.base_url} (modelos disponiveis: {model_ids})."
+            )
 
     def check(self) -> ProviderInfo:
         if self._client is None:

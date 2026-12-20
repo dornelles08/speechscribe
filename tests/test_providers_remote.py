@@ -88,8 +88,8 @@ class FakeClient:
         self.closed = True
 
 
-def health_ok(url, timeout):
-    return 200, {"status": "ok", "model_loaded": True, "model": "whisper-large-v3-turbo"}
+def health_ok(url, timeout, api_key=None):
+    return 200, {"data": [{"id": "whisper-large-v3-turbo"}]}
 
 
 def make_provider(client=None, **kwargs):
@@ -121,21 +121,21 @@ def test_prepare_checks_health_only_and_normalizes_url():
     assert captured["timeout"] == 120.0
     assert info.kind == "remote" and info.supports_partials is False
     assert info.detail == "http://desktop:8000/v1"
-    assert client.models.list_calls == 0  # readiness e so /health, nunca /v1/models
+    assert client.models.list_calls == 0  # readiness usa fetcher HTTP direto, nao o SDK
 
 
-def test_prepare_model_loading_is_unavailable():
-    def loading(url, timeout):
-        return 503, {"status": "model_loading", "model_loaded": False}
+def test_prepare_model_not_in_list_is_configuration_error():
+    def models_without_configured(url, timeout, api_key=None):
+        return 200, {"data": [{"id": "outro-modelo"}]}
 
-    prov, _, _ = make_provider(health_fetcher=loading)
-    with pytest.raises(ProviderUnavailableError) as excinfo:
+    prov, _, _ = make_provider(health_fetcher=models_without_configured)
+    with pytest.raises(ConfigurationError) as excinfo:
         prov.prepare()
-    assert "carregando" in str(excinfo.value)
+    assert "whisper-large-v3-turbo" in str(excinfo.value)
 
 
 def test_prepare_health_connection_failure_is_unavailable():
-    def refused(url, timeout):
+    def refused(url, timeout, api_key=None):
         raise OSError("connection refused")
 
     prov, _, _ = make_provider(health_fetcher=refused)
@@ -144,17 +144,34 @@ def test_prepare_health_connection_failure_is_unavailable():
     assert "desktop" in str(excinfo.value) and KEY not in str(excinfo.value)
 
 
-def test_prepare_does_not_hit_v1_models_even_if_it_would_fail():
-    # /v1/models nao e consultado: auth invalida so aparece na transcricao
-    # (mapeada la), nao mascara a readiness do /health.
-    prov, client, _ = make_provider(FakeClient(models_exc=AuthenticationError()))
-    assert prov.prepare().kind == "remote"
-    assert client.models.list_calls == 0
+def test_prepare_hits_v1_models_with_auth():
+    # /v1/models e consultado via health fetcher com cabecalho Authorization
+    calls = {}
+
+    def models_with_auth(url, timeout, api_key=None):
+        calls["url"] = url
+        calls["api_key"] = api_key
+        return 200, {"data": [{"id": "whisper-large-v3-turbo"}]}
+
+    prov, _, _ = make_provider(health_fetcher=models_with_auth)
+    prov.prepare()
+    assert calls["url"] == "http://desktop:8000/v1/models"
+    assert calls["api_key"] == KEY
+
+
+def test_prepare_v1_models_auth_error_is_provider_auth_error():
+    def models_401(url, timeout, api_key=None):
+        return 401, {}
+
+    prov, _, _ = make_provider(health_fetcher=models_401)
+    with pytest.raises(ProviderAuthError) as excinfo:
+        prov.prepare()
+    assert "autenticacao" in str(excinfo.value)
 
 
 def test_prepare_health_model_mismatch_is_configuration_error():
-    def other_model(url, timeout):
-        return 200, {"status": "ok", "model_loaded": True, "model": "whisper-large-v3"}
+    def other_model(url, timeout, api_key=None):
+        return 200, {"data": [{"id": "whisper-large-v3"}]}
 
     prov, _, _ = make_provider(health_fetcher=other_model)
     with pytest.raises(ConfigurationError) as excinfo:
