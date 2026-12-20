@@ -16,7 +16,8 @@ from .voice import vcommon as vc
 class Session:
     """Uma gravacao: escreve .txt e .wav na hora e fecha o .json no final."""
 
-    def __init__(self, out_dir, model, lang, save_txt=True, save_segments=True):
+    def __init__(self, out_dir, model, lang, save_txt=True, save_segments=True,
+                 provider=None, server=None):
         self.dir = Path(out_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
@@ -28,9 +29,11 @@ class Session:
         self.wav_path = self.dir / f"{base}.wav"
         self.json_path = self.dir / f"{base}.json"
         self.model, self.lang = model, lang
+        self.provider, self.server = provider, server
         self.t0 = time.time()
         self.segments = []
         self.words = 0
+        self.failures = 0  # trechos cuja transcricao falhou (audio segue no .wav)
         self.save_txt = save_txt
         self.save_segments = save_segments
         self._txt = None
@@ -61,6 +64,10 @@ class Session:
             self._txt.write(text + "\n")
             self._txt.flush()  # write-through: nada se perde se o app fechar
 
+    def note_failure(self):
+        """Registra um trecho perdido por falha de transcricao (nunca silencioso)."""
+        self.failures += 1
+
     def close(self):
         if self._wav is not None:
             self._wav.close()
@@ -74,8 +81,14 @@ class Session:
             "modelo": self.model,
             "idioma": self.lang,
         }
+        if self.provider:
+            data["provedor"] = self.provider
+        if self.server:
+            data["servidor_remoto"] = self.server
         if self.save_segments:
             data["segmentos"] = self.segments
+        if self.failures:
+            data["falhas_transcricao"] = self.failures
         self.json_path.write_text(
             json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
         )
@@ -83,4 +96,5 @@ class Session:
             "txt": str(self.txt_path),
             "wav": str(self.wav_path),
             "json": str(self.json_path),
+            "falhas": self.failures,
         }

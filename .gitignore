@@ -43,3 +43,5 @@ src/speechscribe/voice/models/
 
 # Environment
 .env
+.env.*
+!.env.example

@@ -16,6 +16,8 @@ a = Analysis(
         "sounddevice",
         "numpy",
         "requests",
+        "openai",
+        "httpx2",
         "webrtcvad",
         "torch",
     ],
