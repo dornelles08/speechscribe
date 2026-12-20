@@ -610,15 +610,16 @@ class MainWindow(QMainWindow):
                 self.cmb_device.setCurrentIndex(idx)
 
     def _start_worker(self, device, open_mic):
-        # thread da transcricao (provedor local ou remoto via snapshot)
-        self.stt_thread = QThread(self)
+        # thread da transcricao (provedor local ou remoto via snapshot).
+        # Sem parent: objetos com parent nao podem ser movidos entre threads.
+        self.stt_thread = QThread()
         from .worker import Stt
         self.stt = Stt(self.config.provider_snapshot())
         self.stt.moveToThread(self.stt_thread)
         self.stt_thread.started.connect(self.stt.start)
 
         # thread do microfone
-        self.thread = QThread(self)
+        self.thread = QThread()
         self.worker = Worker(
             device, self._effective_model(),
             self.config.get("lang", DEFAULT_LANG),

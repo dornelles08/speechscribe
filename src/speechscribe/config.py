@@ -19,6 +19,37 @@ else:
     DATA_DIR = Path(__file__).resolve().parent.parent.parent
 
 SETTINGS_PATH = DATA_DIR / "settings.json"
+ENV_PATH = DATA_DIR / ".env"
+
+
+def _load_env_file() -> None:
+    """Carrega variaveis de ambiente de um arquivo .env (se existir).
+
+    Variaveis ja definidas no ambiente nao sao sobrescritas. Nao ha dependencia
+    externa (python-dotenv): leitura manual de linhas KEY=VAL, ignorando
+    comentarios e linhas vazias. Aspas ao redor do valor sao removidas.
+    """
+    if not ENV_PATH.exists():
+        return
+    try:
+        for raw in ENV_PATH.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+    except OSError:  # arquivo nao legível: segue sem as variaveis do .env
+        pass
+
+
+# Carrega .env na importacao do modulo, para que TRANSCRIPTION_API_KEY e
+# demais variaveis estejam disponiveis antes de Config ser instanciado.
+_load_env_file()
 
 DEFAULTS: dict[str, Any] = {
     "model": "large-v3-turbo",

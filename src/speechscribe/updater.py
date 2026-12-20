@@ -30,7 +30,10 @@ class Updater(QObject):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._thread = QThread(self)
+        # Sem parent: objetos com parent nao podem ser movidos entre threads.
+        if self.parent() is not None:
+            self.setParent(None)
+        self._thread = QThread()
         self.moveToThread(self._thread)
         self._thread.start()
 

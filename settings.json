@@ -1,0 +1,20 @@
+{
+  "model": "large-v3-turbo",
+  "lang": "pt",
+  "device": null,
+  "whisper_device": "auto",
+  "whisper_compute": "auto",
+  "whisper_threads": null,
+  "whisper_beam": 1,
+  "transcription_provider": "remote",
+  "remote_api_url": "http://100.74.56.46:8000/v1",
+  "remote_model": "whisper-large-v3-turbo",
+  "remote_timeout_s": 120.0,
+  "out_dir": "/Users/dornelles/Developer/speechscribe/data/transcricoes",
+  "silence_end": 0.7,
+  "max_segment_s": 15.0,
+  "theme": "dark",
+  "check_updates": true,
+  "save_txt": true,
+  "save_segments": true
+}
