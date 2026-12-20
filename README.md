@@ -15,6 +15,45 @@ Gravação e transcrição de voz ao vivo para `.txt`, `.wav` e `.json`, com int
   - macOS: `.app`, `.dmg`
   - Windows: `.exe`
 
+## Requisitos
+
+- Python 3.9+
+- PySide6
+- faster-whisper
+- numpy
+- sounddevice
+- requests
+- openai
+
+## Instalação (desenvolvimento)
+
+```bash
+git clone https://github.com/seu-usuario/speechscribe.git
+cd speechscribe
+
+uv sync
+uv run -m speechscribe
+```
+
+Para adicionar uma nova dependência:
+
+```bash
+uv add <pacote>
+```
+
+Para rodar os testes:
+
+```bash
+uv run pytest tests/
+```
+
+## Build executável
+
+```bash
+unset VIRTUAL_ENV
+uv run pyinstaller build/speechscribe.spec
+```
+
 ## Provedor de transcrição: local ou remoto
 
 A captura de áudio é a mesma nos dois modos; só muda quem transcreve:
@@ -42,45 +81,6 @@ uv run -m speechscribe --provider remote --remote-url http://desktop:8000/v1 --r
 ```
 
 Na UI: o indicador no topo mostra `Local · <modelo> · <device>` ou `Remoto · <modelo> · <URL>` (nunca a chave); **Configurações** troca o provedor sem reiniciar (botão **Testar conexão** verifica só `/health`); no remoto o combo de modelo local fica desabilitado. Streaming é MVP2 do servidor e ainda não é usado pelo cliente.
-
-## Requisitos
-
-- Python 3.9+
-- PySide6
-- faster-whisper
-- numpy
-- sounddevice
-- requests
-
-## Instalação (desenvolvimento)
-
-```bash
-git clone https://github.com/seu-usuario/speechscribe.git
-cd speechscribe
-
-uv sync
-uv run -m speechscribe
-```
-
-Para adicionar uma nova dependência:
-
-```bash
-uv add <pacote>
-```
-
-Para rodar os testes:
-
-```bash
-uv sync --extra dev
-uv run pytest tests/
-```
-
-## Build executável
-
-```bash
-unset VIRTUAL_ENV
-uv run pyinstaller build/speechscribe.spec
-```
 
 Os artefatos ficam em `dist/`.
 

@@ -17,7 +17,6 @@ a = Analysis(
         "numpy",
         "requests",
         "openai",
-        "httpx2",
         "webrtcvad",
         "torch",
     ],

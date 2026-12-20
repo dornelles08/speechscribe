@@ -12,15 +12,19 @@ from .base import (
     TranscriptionProviderError,
 )
 from .factory import create_provider
+from .local import LocalTranscriptionProvider
+from .remote import RemoteTranscriptionProvider
 
 __all__ = [
     "ConfigurationError",
     "InvalidAudioError",
+    "LocalTranscriptionProvider",
     "ProviderAuthError",
     "ProviderCancelledError",
     "ProviderInfo",
     "ProviderTimeoutError",
     "ProviderUnavailableError",
+    "RemoteTranscriptionProvider",
     "TranscriptionFailedError",
     "TranscriptionProviderError",
     "create_provider",
