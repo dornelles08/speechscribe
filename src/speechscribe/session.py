@@ -16,7 +16,8 @@ from .voice import vcommon as vc
 class Session:
     """Uma gravacao: escreve .txt e .wav na hora e fecha o .json no final."""
 
-    def __init__(self, out_dir, model, lang, save_txt=True, save_segments=True):
+    def __init__(self, out_dir, model, lang, save_txt=True, save_segments=True,
+                 provider=None, server=None):
         self.dir = Path(out_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
@@ -28,6 +29,7 @@ class Session:
         self.wav_path = self.dir / f"{base}.wav"
         self.json_path = self.dir / f"{base}.json"
         self.model, self.lang = model, lang
+        self.provider, self.server = provider, server
         self.t0 = time.time()
         self.segments = []
         self.words = 0
@@ -79,6 +81,10 @@ class Session:
             "modelo": self.model,
             "idioma": self.lang,
         }
+        if self.provider:
+            data["provedor"] = self.provider
+        if self.server:
+            data["servidor_remoto"] = self.server
         if self.save_segments:
             data["segmentos"] = self.segments
         if self.failures:

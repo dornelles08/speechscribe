@@ -5,65 +5,107 @@ from __future__ import annotations
 import json
 
 import numpy as np
-import pytest
 
 from speechscribe import worker as worker_mod
+from speechscribe.providers.base import ProviderInfo, TranscriptionProviderError
 from speechscribe.session import Session
 from speechscribe.worker import Stt, Worker
 
 
-class FakeTranscriber:
-    instances = []
+class FakeProvider:
+    def __init__(self, kind="local", model="tiny", supports_partials=True,
+                 transcribe_exc=None, prepare_exc=None):
+        self.info = ProviderInfo(kind, model, "fake", supports_partials)
+        self.supports_partials = supports_partials
+        self.supports_streaming = False
+        self._transcribe_exc = transcribe_exc
+        self._prepare_exc = prepare_exc
 
-    def __init__(self, size="tiny", lang="pt", device="auto", compute="auto",
-                 threads=None, beam=1):
-        self.args = (size, lang, device, compute, threads, beam)
-        FakeTranscriber.instances.append(self)
+    def prepare(self):
+        if self._prepare_exc is not None:
+            raise self._prepare_exc
+        return self.info
 
-    def transcribe(self, audio):
-        raise RuntimeError("boom")
+    def check(self):
+        return self.prepare()
+
+    def transcribe(self, audio, *, language):
+        if self._transcribe_exc is not None:
+            raise self._transcribe_exc
+        return "texto fake"
+
+    def request_cancel(self):
+        pass
+
+    def clear_cancel(self):
+        pass
+
+    def close(self):
+        pass
 
 
-@pytest.fixture(autouse=True)
-def _fake_transcriber(monkeypatch):
-    FakeTranscriber.instances = []
-    monkeypatch.setattr(worker_mod, "Transcriber", FakeTranscriber)
+def factory_from(mapping):
+    def factory(snapshot):
+        snap = dict(snapshot or {})
+        kind = snap.get("provider") or "local"
+        model = snap.get("remote_model") if kind == "remote" else snap.get("model", "tiny")
+        return mapping(kind, model, snap)
+
+    return factory
 
 
-def test_load_model_while_busy_is_deferred_not_dropped(qapp):
-    stt = Stt("tiny", "pt")
+LOCAL_SNAP = {"provider": "local", "model": "tiny", "lang": "pt"}
+REMOTE_SNAP = {"provider": "remote", "remote_model": "whisper-large-v3-turbo", "lang": "pt"}
+
+
+def test_load_provider_while_busy_is_deferred_not_dropped(qapp):
+    factory = factory_from(lambda kind, model, snap: FakeProvider(kind, model))
+    stt = Stt(LOCAL_SNAP, provider_factory=factory)
+    stt.start()
+    seen = []
+    stt.provider_ready.connect(lambda info: seen.append(info["kind"]))
+
     stt._busy = True
-    stt.load_model("base")  # nao pode sumir em silencio
-    assert stt.model_size == "tiny"
-    assert stt._pending_load is not None
+    stt.load_provider(REMOTE_SNAP)  # nao pode sumir em silencio
+    assert stt.provider_kind == "local"
+    assert stt._pending_provider is not None
 
     stt._busy = False
     stt._drain()
-    assert stt.model_size == "base"
-    assert stt._pending_load is None
-    assert FakeTranscriber.instances[-1].args[0] == "base"
+    assert stt.provider_kind == "remote"
+    assert stt.model_size == "whisper-large-v3-turbo"
+    assert stt._pending_provider is None
+    assert seen == ["remote"]
+    stt.shutdown()
 
 
-def test_reload_failure_keeps_current_model_and_resyncs(qapp, monkeypatch):
-    stt = Stt("tiny", "pt")
-    stt._stt = FakeTranscriber("tiny", "pt")
-    seen_ready, seen_error = [], []
-    stt.ready.connect(seen_ready.append)
-    stt.error.connect(seen_error.append)
+def test_load_provider_failure_keeps_current_and_resyncs(qapp):
+    def mapping(kind, model, snap):
+        if kind == "remote":
+            return FakeProvider(kind, model, prepare_exc=TranscriptionProviderError(
+                "Falha de autenticacao no servidor remoto (HTTP 401)."))
+        return FakeProvider(kind, model)
 
-    def failing(size, *a, **kw):
-        raise RuntimeError("sem rede")
+    stt = Stt(LOCAL_SNAP, provider_factory=factory_from(mapping))
+    stt.start()
+    seen_ready, seen_errors = [], []
+    stt.provider_ready.connect(seen_ready.append)
+    stt.error.connect(seen_errors.append)
 
-    monkeypatch.setattr(worker_mod, "Transcriber", failing)
-    stt.reload_params("base", "pt", "auto", "auto", None, 1)
+    stt.load_provider(REMOTE_SNAP)
+    assert stt.provider_kind == "local"  # provedor anterior preservado e sinalizado
     assert stt.model_size == "tiny"
-    assert seen_ready == ["tiny"]  # UI volta ao modelo vigente, nao trava desabilitada
-    assert seen_error and "base" not in seen_error[0]
+    assert seen_ready[-1]["kind"] == "local"  # UI ressincroniza com o vigente
+    assert seen_errors and "autenticacao" in seen_errors[0]
+    stt.shutdown()
 
 
 def test_commit_error_emits_segment_error_and_still_commits_done(qapp):
-    stt = Stt("tiny", "pt")
-    stt._stt = FakeTranscriber("tiny", "pt")
+    factory = factory_from(
+        lambda kind, model, snap: FakeProvider(
+            kind, model, transcribe_exc=RuntimeError("boom")))
+    stt = Stt(LOCAL_SNAP, provider_factory=factory)
+    stt.start()
     seg_errors, errors, segments, done = [], [], [], []
     stt.segment_error.connect(seg_errors.append)
     stt.error.connect(errors.append)
@@ -77,6 +119,7 @@ def test_commit_error_emits_segment_error_and_still_commits_done(qapp):
     assert errors == []  # nao-fatal: nao vira pill de erro fatal
     assert segments == [(1, "", 0.0, 1.0)]
     assert done == [7]  # finalizacao preservada mesmo com trecho perdido
+    stt.shutdown()
 
 
 def test_worker_uses_configured_silence_and_max_segment(qapp):

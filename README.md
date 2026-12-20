@@ -15,6 +15,34 @@ Gravação e transcrição de voz ao vivo para `.txt`, `.wav` e `.json`, com int
   - macOS: `.app`, `.dmg`
   - Windows: `.exe`
 
+## Provedor de transcrição: local ou remoto
+
+A captura de áudio é a mesma nos dois modos; só muda quem transcreve:
+
+- **Local** (padrão): faster-whisper nesta máquina — modelos/dispositivo/precisão em `settings.json` (`model`, `whisper_device`, `whisper_compute`, `whisper_threads`, `whisper_beam`).
+- **Remoto**: cada trecho fechado pelo VAD é enviado à API central (Vox, compatível com a SDK OpenAI) no desktop com GPU, acessível pela Tailscale. No MVP remoto **não há parciais** — só o texto confirmado de cada trecho, com indicador “transcrevendo (remoto)…”. **Não há fallback silencioso**: se o servidor estiver fora, o app avisa e não grava transcrição (o `.wav` continua sendo salvo; trechos que falharam são contados em `falhas_transcricao` no JSON).
+
+Configuração (precedência: CLI > ambiente > `settings.json`):
+
+| Campo | Env | Default |
+|---|---|---|
+| `transcription_provider` | `TRANSCRIPTION_PROVIDER` | `local` |
+| `remote_api_url` | `TRANSCRIPTION_API_URL` | — (ex.: `http://desktop:8000/v1`) |
+| `remote_model` | `TRANSCRIPTION_MODEL` | `whisper-large-v3-turbo` |
+| `remote_timeout_s` | `TRANSCRIPTION_TIMEOUT_S` | `120` |
+| *(só ambiente, nunca salvo)* | `TRANSCRIPTION_API_KEY` | — |
+
+```bash
+export TRANSCRIPTION_PROVIDER=remote
+export TRANSCRIPTION_API_URL=http://desktop:8000/v1   # MagicDNS Tailscale ou IP 100.x
+export TRANSCRIPTION_API_KEY=<chave do Vox>
+uv run -m speechscribe
+# ou tudo pela CLI:
+uv run -m speechscribe --provider remote --remote-url http://desktop:8000/v1 --remote-model whisper-large-v3-turbo
+```
+
+Na UI: o indicador no topo mostra `Local · <modelo> · <device>` ou `Remoto · <modelo> · <URL>` (nunca a chave); **Configurações** troca o provedor sem reiniciar (botão **Testar conexão** verifica só `/health`); no remoto o combo de modelo local fica desabilitado. Streaming é MVP2 do servidor e ainda não é usado pelo cliente.
+
 ## Requisitos
 
 - Python 3.9+

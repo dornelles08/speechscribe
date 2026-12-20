@@ -8,6 +8,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from PySide6.QtCore import QMetaObject, QThread, QTimer, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase, QKeySequence, QShortcut
@@ -45,7 +46,9 @@ logger = logging.getLogger("speechscribe")
 
 def apply_overrides(config, device=None, model=None, lang=None, out_dir=None,
                     whisper_device=None, whisper_compute=None,
-                    whisper_threads=None, whisper_beam=None):
+                    whisper_threads=None, whisper_beam=None,
+                    provider=None, remote_url=None, remote_model=None,
+                    remote_timeout=None):
     """Aplica apenas overrides explicitamente informados (None = nao informado).
 
     Sentinela None — e nao comparacao com defaults — para que um valor de CLI
@@ -67,6 +70,14 @@ def apply_overrides(config, device=None, model=None, lang=None, out_dir=None,
         config.set("whisper_threads", whisper_threads)
     if whisper_beam is not None:
         config.set("whisper_beam", whisper_beam)
+    if provider is not None:
+        config.set("transcription_provider", provider)
+    if remote_url is not None:
+        config.set("remote_api_url", remote_url)
+    if remote_model is not None:
+        config.set("remote_model", remote_model)
+    if remote_timeout is not None:
+        config.set("remote_timeout_s", remote_timeout)
 
 
 class SettingsDialog(QDialog):
@@ -87,6 +98,47 @@ class SettingsDialog(QDialog):
         grid.setSpacing(10)
 
         row = 0
+
+        # Provedor de transcricao (local nesta maquina x API remota)
+        grid.addWidget(QLabel("Provedor:"), row, 0)
+        self.cmb_provider = QComboBox()
+        self.cmb_provider.addItem("Local (nesta maquina)", "local")
+        self.cmb_provider.addItem("Remoto (API Vox/OpenAI-compat)", "remote")
+        self.cmb_provider.currentIndexChanged.connect(self._update_provider_fields)
+        grid.addWidget(self.cmb_provider, row, 1)
+        row += 1
+
+        # Servidor remoto (so no modo remoto; chave vem do ambiente)
+        grid.addWidget(QLabel("Servidor remoto (URL):"), row, 0)
+        self.edit_remote_url = QLineEdit()
+        self.edit_remote_url.setPlaceholderText("ex.: http://desktop:8000/v1")
+        grid.addWidget(self.edit_remote_url, row, 1)
+        row += 1
+
+        grid.addWidget(QLabel("Modelo remoto:"), row, 0)
+        self.edit_remote_model = QLineEdit()
+        self.edit_remote_model.setPlaceholderText("whisper-large-v3-turbo")
+        grid.addWidget(self.edit_remote_model, row, 1)
+        row += 1
+
+        grid.addWidget(QLabel("Timeout por trecho (s):"), row, 0)
+        self.spin_remote_timeout = QSpinBox()
+        self.spin_remote_timeout.setRange(5, 600)
+        self.spin_remote_timeout.setSuffix(" s")
+        self.spin_remote_timeout.setToolTip(
+            "Tempo maximo de espera por trecho no servidor remoto."
+        )
+        grid.addWidget(self.spin_remote_timeout, row, 1)
+        row += 1
+
+        grid.addWidget(QLabel("Chave de API:"), row, 0)
+        self.lbl_api_key = QLabel("")
+        self.lbl_api_key.setWordWrap(True)
+        self.lbl_api_key.setToolTip(
+            "A chave nunca e salva aqui: defina TRANSCRIPTION_API_KEY no ambiente."
+        )
+        grid.addWidget(self.lbl_api_key, row, 1)
+        row += 1
 
         # Modelo Whisper
         grid.addWidget(QLabel("Modelo Whisper:"), row, 0)
@@ -190,10 +242,33 @@ class SettingsDialog(QDialog):
 
         lay.addLayout(grid)
 
+        self._local_widgets = [
+            self.cmb_model, self.cmb_whisper_device, self.cmb_whisper_compute,
+            self.spin_threads, self.spin_beam,
+        ]
+        self._remote_widgets = [
+            self.edit_remote_url, self.edit_remote_model, self.spin_remote_timeout,
+        ]
+
         botoes = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         botoes.accepted.connect(self._save)
         botoes.rejected.connect(self.reject)
         lay.addWidget(botoes)
+
+    def _provider_kind(self):
+        return self.cmb_provider.currentData() or "local"
+
+    def _update_provider_fields(self, *_args):
+        remote = self._provider_kind() == "remote"
+        for w in self._remote_widgets:
+            w.setEnabled(remote)
+        for w in self._local_widgets:
+            w.setEnabled(not remote)
+        self.lbl_api_key.setText(
+            "configurada via ambiente (TRANSCRIPTION_API_KEY)"
+            if self.config.api_key else
+            "nao configurada - defina TRANSCRIPTION_API_KEY no ambiente"
+        )
 
     def _browse_out_dir(self):
         d = QFileDialog.getExistingDirectory(self, "Escolher pasta de transcricoes")
@@ -201,6 +276,16 @@ class SettingsDialog(QDialog):
             self.edit_out_dir.setText(d)
 
     def _load_from_config(self):
+        idx = self.cmb_provider.findData(self.config.get("transcription_provider", "local"))
+        if idx >= 0:
+            self.cmb_provider.setCurrentIndex(idx)
+        self.edit_remote_url.setText(self.config.get("remote_api_url", ""))
+        self.edit_remote_model.setText(self.config.get("remote_model", ""))
+        try:
+            timeout = float(self.config.get("remote_timeout_s", 120.0))
+        except (TypeError, ValueError):
+            timeout = 120.0
+        self.spin_remote_timeout.setValue(int(timeout))
         self.cmb_model.setCurrentText(self.config.get("model", DEFAULT_MODEL))
         self.edit_lang.setText(self.config.get("lang", DEFAULT_LANG))
         dev = self.config.get("device")
@@ -216,6 +301,7 @@ class SettingsDialog(QDialog):
         self.edit_out_dir.setText(self.config.get("out_dir", ""))
         self.chk_save_txt.setChecked(bool(self.config.get("save_txt", True)))
         self.chk_save_segments.setChecked(bool(self.config.get("save_segments", True)))
+        self._update_provider_fields()
 
     def _save(self):
         if not self.edit_out_dir.text().strip():
@@ -224,6 +310,24 @@ class SettingsDialog(QDialog):
                 "Informe a pasta onde salvar as transcricoes.",
             )
             return
+        if self._provider_kind() == "remote":
+            parts = urlsplit(self.edit_remote_url.text().strip())
+            if parts.scheme not in ("http", "https") or not parts.hostname:
+                QMessageBox.warning(
+                    self, "Configuracao invalida",
+                    "Informe a URL do servidor remoto, ex.: http://desktop:8000/v1",
+                )
+                return
+            if not self.edit_remote_model.text().strip():
+                QMessageBox.warning(
+                    self, "Configuracao invalida",
+                    "Informe o modelo remoto, ex.: whisper-large-v3-turbo",
+                )
+                return
+        self.config.set("transcription_provider", self._provider_kind())
+        self.config.set("remote_api_url", self.edit_remote_url.text().strip())
+        self.config.set("remote_model", self.edit_remote_model.text().strip())
+        self.config.set("remote_timeout_s", float(self.spin_remote_timeout.value()))
         self.config.set("model", self.cmb_model.currentText())
         self.config.set("lang", self.edit_lang.text().strip() or DEFAULT_LANG)
         dev_text = self.edit_device.text().strip()
@@ -247,8 +351,8 @@ class MainWindow(QMainWindow):
     req_start = Signal()
     req_stop = Signal()
     req_device = Signal(object)
-    req_model = Signal(str)
-    req_stt_reload = Signal(str, str, str, str, object, int)
+    req_provider = Signal(dict)
+    req_check_connection = Signal()
     req_worker_cfg = Signal(str, bool, bool, str, str, float, float)
     req_selftest = Signal()
 
@@ -263,6 +367,10 @@ class MainWindow(QMainWindow):
         whisper_compute=None,
         whisper_threads=None,
         whisper_beam=None,
+        provider=None,
+        remote_url=None,
+        remote_model=None,
+        remote_timeout=None,
     ):
         super().__init__()
         self.setWindowTitle(f"SpeechScribe v{__version__}")
@@ -275,25 +383,23 @@ class MainWindow(QMainWindow):
         self._committed = []
         self._partial = ""
         self._ready_mic = False
-        self._ready_model = False
+        self._ready_provider = False
+        self._provider_info = None
 
         self.config = Config()
-        self._apply_config_overrides(device, model, lang, out_dir,
-                                     whisper_device, whisper_compute,
-                                     whisper_threads, whisper_beam)
+        self._apply_config_overrides(
+            device, model, lang, out_dir, whisper_device, whisper_compute,
+            whisper_threads, whisper_beam, provider, remote_url,
+            remote_model, remote_timeout,
+        )
 
         self._build_ui()
         self._populate_devices(self.config.get("device"))
-        self._start_worker(
-            self.config.get("device"), self.config.get("model"),
-            self.config.get("lang"),
-            open_mic=not selftest,
-            whisper_device=self.config.get("whisper_device"),
-            whisper_compute=self.config.get("whisper_compute"),
-            whisper_threads=self.config.get("whisper_threads"),
-            whisper_beam=self.config.get("whisper_beam"),
-        )
-        self._on_status(f"Carregando modelo Whisper '{self.config.get('model')}'...")
+        self._start_worker(self.config.get("device"), open_mic=not selftest)
+        if self._provider_kind() == "remote":
+            self._on_status("Conectando ao servidor remoto...")
+        else:
+            self._on_status(f"Carregando modelo Whisper '{self.config.get('model')}'...")
 
         self._ui_timer = QTimer(self)
         self._ui_timer.setInterval(500)
@@ -308,13 +414,25 @@ class MainWindow(QMainWindow):
 
     def _apply_config_overrides(self, device, model, lang, out_dir,
                                 whisper_device, whisper_compute,
-                                whisper_threads, whisper_beam):
+                                whisper_threads, whisper_beam,
+                                provider=None, remote_url=None,
+                                remote_model=None, remote_timeout=None):
         """Argumentos de linha de comando sobrescrevem o config."""
         apply_overrides(
             self.config, device=device, model=model, lang=lang, out_dir=out_dir,
             whisper_device=whisper_device, whisper_compute=whisper_compute,
             whisper_threads=whisper_threads, whisper_beam=whisper_beam,
+            provider=provider, remote_url=remote_url,
+            remote_model=remote_model, remote_timeout=remote_timeout,
         )
+
+    def _provider_kind(self):
+        return str(self.config.get("transcription_provider", "local") or "local").lower()
+
+    def _effective_model(self):
+        if self._provider_kind() == "remote":
+            return self.config.get("remote_model", "") or ""
+        return self.config.get("model", DEFAULT_MODEL)
 
     # ------------------------------------------------------------ interface
     def _build_ui(self):
@@ -333,6 +451,18 @@ class MainWindow(QMainWindow):
         self.lbl_proc.setObjectName("proc")
         self.lbl_proc.hide()
         top.addWidget(self.lbl_proc)
+        self.lbl_provider = QLabel("")
+        self.lbl_provider.setObjectName("provider")
+        top.addWidget(self.lbl_provider)
+        self.btn_test_connection = QPushButton("Testar conexao")
+        self.btn_test_connection.setToolTip(
+            "Verifica /health do servidor remoto (sem transcrever)."
+        )
+        self.btn_test_connection.clicked.connect(
+            lambda: self.req_check_connection.emit()
+        )
+        self.btn_test_connection.hide()
+        top.addWidget(self.btn_test_connection)
         top.addStretch(1)
         top.addWidget(QLabel("Microfone"))
         self.cmb_device = QComboBox()
@@ -405,10 +535,32 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key_Return), self, activated=self._toggle)
         QShortcut(QKeySequence(Qt.Key_Enter), self, activated=self._toggle)
 
+    def _begin_provider_load(self):
+        """Trava a UI enquanto o Stt prepara o provedor (thread dele)."""
+        self._ready_provider = False
+        self.btn_rec.setEnabled(False)
+        self.cmb_model.setEnabled(False)
+        self.cmb_device.setEnabled(False)
+        self.btn_settings.setEnabled(False)
+        self.btn_test_connection.setEnabled(False)
+        if self._provider_kind() == "remote":
+            self.lbl_download.setText(
+                "Verificando servidor remoto (sem transcrever audio)..."
+            )
+            self._on_status("Conectando ao servidor remoto...")
+        else:
+            self.lbl_download.setText("Recarregando modelo Whisper...")
+            self._on_status(
+                f"Carregando modelo Whisper '{self.config.get('model')}'..."
+            )
+        self.lbl_download.show()
+
     def _open_settings(self):
         keys = ("model", "lang", "whisper_device", "whisper_compute",
                 "whisper_threads", "whisper_beam", "out_dir", "save_txt",
-                "save_segments", "device", "silence_end", "max_segment_s")
+                "save_segments", "device", "silence_end", "max_segment_s",
+                "transcription_provider", "remote_api_url", "remote_model",
+                "remote_timeout_s")
         before = {k: self.config.get(k) for k in keys}
         dlg = SettingsDialog(self.config, self)
         if not dlg.exec():
@@ -417,43 +569,30 @@ class MainWindow(QMainWindow):
         changed = {k for k in keys if self.config.get(k) != before[k]}
         if not changed:
             return
-        # Saida/sessao/VAD: vale na hora, sem reiniciar.
+        # Saida/sessao/VAD: vale na hora, sem reiniciar. Modelo = efetivo do provedor.
         self.req_worker_cfg.emit(
             str(self.config.get("out_dir")),
             bool(self.config.get("save_txt", True)),
             bool(self.config.get("save_segments", True)),
             self.config.get("lang", DEFAULT_LANG),
-            self.config.get("model", DEFAULT_MODEL),
+            self._effective_model(),
             float(self.config.get("silence_end", 0.7)),
             float(self.config.get("max_segment_s", 15.0)),
         )
         # Microfone: reconecta se mudou.
         if "device" in changed:
             self.req_device.emit(self.config.get("device"))
-        # Motor Whisper: recarrega na thread do Stt se modelo/idioma/device mudou.
-        if changed & {"model", "lang", "whisper_device", "whisper_compute",
-                      "whisper_threads", "whisper_beam"}:
+        # Provedor (local/remoto, modelo, idioma, device...): troca dinamica na
+        # thread do Stt; se falhar, a UI ressincroniza com o provedor vigente.
+        provider_keys = {"transcription_provider", "remote_api_url", "remote_model",
+                         "remote_timeout_s", "model", "lang", "whisper_device",
+                         "whisper_compute", "whisper_threads", "whisper_beam"}
+        if changed & provider_keys:
             self.cmb_model.blockSignals(True)
             self.cmb_model.setCurrentText(self.config.get("model", DEFAULT_MODEL))
             self.cmb_model.blockSignals(False)
-            self._ready_model = False
-            self.btn_rec.setEnabled(False)
-            self.cmb_model.setEnabled(False)
-            self.cmb_device.setEnabled(False)
-            self.btn_settings.setEnabled(False)
-            self.lbl_download.setText("Recarregando modelo Whisper...")
-            self.lbl_download.show()
-            self._on_status(
-                f"Carregando modelo Whisper '{self.config.get('model')}'..."
-            )
-            self.req_stt_reload.emit(
-                self.config.get("model", DEFAULT_MODEL),
-                self.config.get("lang", DEFAULT_LANG),
-                self.config.get("whisper_device", "auto"),
-                self.config.get("whisper_compute", "auto"),
-                self.config.get("whisper_threads"),
-                int(self.config.get("whisper_beam", 1)),
-            )
+            self._begin_provider_load()
+            self.req_provider.emit(self.config.provider_snapshot())
 
     def _populate_devices(self, device):
         self.cmb_device.addItem("Microfone padrao do sistema", None)
@@ -470,21 +609,20 @@ class MainWindow(QMainWindow):
             if idx >= 0:
                 self.cmb_device.setCurrentIndex(idx)
 
-    def _start_worker(self, device, model, lang, open_mic,
-                      whisper_device="auto", whisper_compute="auto",
-                      whisper_threads=None, whisper_beam=1):
-        # thread do Whisper (transcricao)
+    def _start_worker(self, device, open_mic):
+        # thread da transcricao (provedor local ou remoto via snapshot)
         self.stt_thread = QThread(self)
         from .worker import Stt
-        self.stt = Stt(model, lang, whisper_device, whisper_compute,
-                       whisper_threads, whisper_beam)
+        self.stt = Stt(self.config.provider_snapshot())
         self.stt.moveToThread(self.stt_thread)
         self.stt_thread.started.connect(self.stt.start)
 
         # thread do microfone
         self.thread = QThread(self)
         self.worker = Worker(
-            device, model, lang, self.out_dir or self.config.get("out_dir"),
+            device, self._effective_model(),
+            self.config.get("lang", DEFAULT_LANG),
+            self.out_dir or self.config.get("out_dir"),
             save_txt=self.config.get("save_txt", True),
             save_segments=self.config.get("save_segments", True),
             silence_end=float(self.config.get("silence_end", 0.7)),
@@ -499,8 +637,8 @@ class MainWindow(QMainWindow):
         self.req_start.connect(self.worker.start_rec)
         self.req_stop.connect(self.worker.stop_rec)
         self.req_device.connect(self.worker.set_device)
-        self.req_model.connect(self.stt.load_model)
-        self.req_stt_reload.connect(self.stt.reload_params)
+        self.req_provider.connect(self.stt.load_provider)
+        self.req_check_connection.connect(self.stt.check_provider)
         self.req_worker_cfg.connect(self.worker.update_config)
         self.req_selftest.connect(self.stt.transcribe_selftest)
 
@@ -516,6 +654,7 @@ class MainWindow(QMainWindow):
         self.worker.ready.connect(self._on_worker_ready)
 
         # stt -> worker
+        self.stt.provider_ready.connect(self.worker._on_provider_info)
         self.stt.partial_ready.connect(self.worker._on_partial_ready)
         self.stt.segment_ready.connect(self.worker._on_segment_ready)
         self.stt.commit_done.connect(self.worker._on_commit_done)
@@ -523,6 +662,8 @@ class MainWindow(QMainWindow):
 
         # stt -> interface
         self.stt.ready.connect(self._on_model_ready)
+        self.stt.provider_ready.connect(self._on_provider_ready)
+        self.stt.connection_checked.connect(self._on_connection_checked)
         self.stt.segment_error.connect(self._on_segment_error)
         self.stt.error.connect(self._on_error)
         self.stt.busy.connect(self._on_busy)
@@ -558,9 +699,13 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(out_dir)))
 
     # ------------------------------------------------------------ sinais do worker
+    def _is_local_provider(self):
+        kind = (self._provider_info or {}).get("kind") or self._provider_kind()
+        return kind == "local"
+
     def _on_status(self, msg):
         colors = {"Pronto": "#3fb950", "Gravando": "#e5484d", "Salvo": "#3fb950"}
-        waiting = msg.startswith(("Carregando", "Finalizando"))
+        waiting = msg.startswith(("Carregando", "Finalizando", "Conectando"))
         color = colors.get(msg, "#d0a215" if waiting else "#8b929c")
         self.pill.setText(msg)
         self.pill.setStyleSheet(
@@ -575,11 +720,13 @@ class MainWindow(QMainWindow):
             self.cmb_device.setEnabled(False)
             self.cmb_model.setEnabled(False)
             self.btn_settings.setEnabled(False)
+            self.btn_test_connection.setEnabled(False)
         elif msg == "Finalizando...":
             self.btn_rec.setEnabled(False)
             self.cmb_device.setEnabled(False)
             self.cmb_model.setEnabled(False)
             self.btn_settings.setEnabled(False)
+            self.btn_test_connection.setEnabled(False)
             self.scope.set_recording(False)
             self._recording = False
             self._elapsed_frozen = time.time() - self._t0
@@ -591,40 +738,75 @@ class MainWindow(QMainWindow):
             self.btn_rec.setText("GRAVAR")
             self.btn_rec.setChecked(False)
             self.cmb_device.setEnabled(True)
-            self.cmb_model.setEnabled(True)
+            self.cmb_model.setEnabled(self._is_local_provider())
             self.btn_settings.setEnabled(True)
+            self.btn_test_connection.setEnabled(not self._is_local_provider())
 
     def _on_worker_ready(self, _model=""):
         self._ready_mic = True
         self._maybe_ready()
 
     def _on_model_ready(self, _model=""):
-        self._ready_model = True
+        self._ready_provider = True
         self.lbl_download.hide()
-        if _model and _model != self.cmb_model.currentText():
+        if (_model and self._is_local_provider()
+                and _model != self.cmb_model.currentText()):
             # Ressincroniza apos recarga recusada/falha (modelo vigente e o antigo).
             self.cmb_model.blockSignals(True)
             self.cmb_model.setCurrentText(_model)
             self.cmb_model.blockSignals(False)
         self._maybe_ready()
 
+    @Slot(dict)
+    def _on_provider_ready(self, info):
+        self._provider_info = info
+        self._ready_provider = True
+        self.lbl_download.hide()
+        kind = info.get("kind", "local")
+        detail = info.get("detail", "")
+        if kind == "remote":
+            self.lbl_provider.setText(
+                f"Remoto · {info.get('model', '')} · {detail}"
+            )
+            self.lbl_proc.setText("transcrevendo (remoto)…")
+        else:
+            self.lbl_provider.setText(
+                f"Local · {info.get('model', '')} · {detail}"
+            )
+            self.lbl_proc.setText("transcrevendo…")
+        self.btn_test_connection.setVisible(kind == "remote")
+        self.cmb_model.setEnabled(kind == "local" and not self._recording)
+        self._maybe_ready()
+
+    @Slot(bool, str)
+    def _on_connection_checked(self, ok, msg):
+        if ok:
+            detail = (self._provider_info or {}).get("detail", "")
+            QMessageBox.information(
+                self, "Conexao remota",
+                f"Servidor OK: {detail} (modelo {msg})",
+            )
+        else:
+            self._show_error(msg)
+            QMessageBox.warning(self, "Conexao remota", msg)
+
     def _maybe_ready(self):
-        if self._ready_mic and self._ready_model and not self._recording:
+        if self._ready_mic and self._ready_provider and not self._recording:
             self.btn_rec.setEnabled(True)
             self._on_status("Pronto")
 
     def _on_model_change(self, size):
-        if not hasattr(self, "stt") or size == self.stt.model_size or self._recording:
+        if (not hasattr(self, "stt") or self._recording
+                or not self._is_local_provider()
+                or size == self.stt.model_size):
             return
-        self._ready_model = False
-        self.btn_rec.setEnabled(False)
-        self.cmb_model.setEnabled(False)
-        self.cmb_device.setEnabled(False)
-        self.btn_settings.setEnabled(False)
+        self._begin_provider_load()
         self.lbl_download.setText(f"Baixando modelo Whisper '{size}'...")
-        self.lbl_download.show()
         self._on_status(f"Carregando modelo Whisper '{size}'...")
-        self.req_model.emit(size)
+        snapshot = self.config.provider_snapshot()
+        snapshot["provider"] = "local"
+        snapshot["model"] = size
+        self.req_provider.emit(snapshot)
 
     @Slot(bool)
     def _on_busy(self, busy):
@@ -650,7 +832,9 @@ class MainWindow(QMainWindow):
             return
         self._show_error(msg)
         low = msg.lower()
-        if "microfone" in low or "modelo" in low:
+        if any(k in low for k in ("microfone", "modelo", "servidor", "provedor",
+                                  "autenticacao", "timeout", "indisponivel",
+                                  "remoto")):
             self.btn_rec.setEnabled(False)
         self.pill.setText("Erro")
         self.pill.setStyleSheet(
@@ -775,6 +959,7 @@ QLabel { color: #cbd2dc; }
 QLabel#pill { background: #232830; color: #cbd2dc; border: 1px solid #2f3640;
               border-radius: 12px; padding: 4px 14px; font-weight: 600; }
 QLabel#info { color: #8b929c; }
+QLabel#provider { color: #8b929c; font-size: 12px; }
 QLabel#proc { color: #d0a215; font-size: 12px; }
 QLabel#download { color: #d0a215; font-size: 13px; font-weight: 600; }
 QLabel#error { color: #f2555a; font-size: 12px; font-weight: 600; }
@@ -833,6 +1018,22 @@ def main():
         default=None,
         help="pasta onde salvar as gravacoes",
     )
+    p.add_argument(
+        "--provider", choices=("local", "remote"), default=None,
+        help="provedor de transcricao (padrao: settings.json; local = nesta maquina)",
+    )
+    p.add_argument(
+        "--remote-url", default=None,
+        help="URL base da API remota, ex.: http://desktop:8000/v1 (chave: TRANSCRIPTION_API_KEY)",
+    )
+    p.add_argument(
+        "--remote-model", default=None,
+        help="modelo remoto, ex.: whisper-large-v3-turbo",
+    )
+    p.add_argument(
+        "--remote-timeout", type=float, default=None,
+        help="timeout por trecho no servidor remoto, em segundos",
+    )
     p.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
     a = p.parse_args()
 
@@ -867,11 +1068,15 @@ def main():
         device, a.model, a.lang, a.out, selftest=a.selftest,
         whisper_device=a.whisper_device, whisper_compute=a.whisper_compute,
         whisper_threads=a.whisper_threads, whisper_beam=a.whisper_beam,
+        provider=a.provider, remote_url=a.remote_url,
+        remote_model=a.remote_model, remote_timeout=a.remote_timeout,
     )
     win.show()
 
     if a.selftest:
         win.stt.ready.connect(win._selftest_ready)
+        if win.stt.is_ready():  # remoto pode ficar pronto antes do connect acima
+            QTimer.singleShot(300, lambda: win._selftest_ready(win.stt.model_size))
         QTimer.singleShot(60000, win.close)
 
     code = app.exec()

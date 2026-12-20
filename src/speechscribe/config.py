@@ -28,6 +28,12 @@ DEFAULTS: dict[str, Any] = {
     "whisper_compute": "auto",
     "whisper_threads": None,
     "whisper_beam": 1,
+    # Provedor de transcricao: "local" (padrao historico) ou "remote" (API Vox/OpenAI).
+    # A chave (TRANSCRIPTION_API_KEY) fica SO no ambiente, nunca neste arquivo.
+    "transcription_provider": "local",
+    "remote_api_url": "",
+    "remote_model": "whisper-large-v3-turbo",
+    "remote_timeout_s": 120.0,
     "out_dir": str(DATA_DIR / "data" / "transcricoes"),
     "silence_end": 0.7,
     "max_segment_s": 15.0,
@@ -46,6 +52,15 @@ class Config:
         self._data = dict(DEFAULTS)
         self.load()
 
+    # Variaveis de ambiente que sobrescrevem o settings.json (nunca a chave:
+    # TRANSCRIPTION_API_KEY e lida direto do ambiente em Config.api_key).
+    _ENV_OVERRIDES = {
+        "TRANSCRIPTION_PROVIDER": "transcription_provider",
+        "TRANSCRIPTION_API_URL": "remote_api_url",
+        "TRANSCRIPTION_MODEL": "remote_model",
+        "TRANSCRIPTION_TIMEOUT_S": "remote_timeout_s",
+    }
+
     def load(self) -> None:
         if self.path.exists():
             try:
@@ -54,8 +69,40 @@ class Config:
                     self._data.update(raw)
             except Exception:  # arquivo corrompido: mantem padroes
                 pass
+        for env_key, cfg_key in self._ENV_OVERRIDES.items():
+            value = os.environ.get(env_key, "").strip()
+            if not value:
+                continue
+            if cfg_key == "remote_timeout_s":
+                try:
+                    value = float(value)
+                except ValueError:
+                    pass  # factory valida e reporta como ConfigurationError
+            self._data[cfg_key] = value
+
+    @property
+    def api_key(self) -> str | None:
+        """Chave da API remota: somente do ambiente, nunca persistida."""
+        return os.environ.get("TRANSCRIPTION_API_KEY", "").strip() or None
+
+    def provider_snapshot(self) -> dict:
+        """Configuracao resolvida (arquivo+ambiente) para a fabrica de provedores."""
+        return {
+            "provider": self._data.get("transcription_provider", "local"),
+            "model": self._data.get("model", "large-v3-turbo"),
+            "lang": self._data.get("lang", "pt"),
+            "whisper_device": self._data.get("whisper_device", "auto"),
+            "whisper_compute": self._data.get("whisper_compute", "auto"),
+            "whisper_threads": self._data.get("whisper_threads"),
+            "whisper_beam": self._data.get("whisper_beam", 1),
+            "remote_api_url": self._data.get("remote_api_url", ""),
+            "remote_model": self._data.get("remote_model", ""),
+            "remote_timeout_s": self._data.get("remote_timeout_s", 120.0),
+            "api_key": self.api_key,
+        }
 
     def save(self) -> None:
+        self._data.pop("api_key", None)  # defensivo: chave nunca vai ao JSON
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(
             json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8"
